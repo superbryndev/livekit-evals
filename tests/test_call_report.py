@@ -2143,7 +2143,7 @@ async def test_context_names_the_first_agent_s_prompt_the_room_and_the_caller(ht
         "participant_identity": "sip_+12125550123",
         "ring_started_at": "2025-10-09T08:53:17.600Z",
     }
-    assert environment["livekit_evals_version"] == "0.4.0"
+    assert environment["livekit_evals_version"] == "0.4.1"
     assert set(environment) == {"livekit_evals_version", "livekit_agents_version", "livekit_rtc_version",
                                 "python_version"}
     assert pushed == [{"api_key": "k", "api_base_url": BASE, "template": "You are {{name}}.", "version": "v3",
