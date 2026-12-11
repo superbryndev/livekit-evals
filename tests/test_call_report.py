@@ -2143,7 +2143,7 @@ async def test_context_names_the_first_agent_s_prompt_the_room_and_the_caller(ht
         "participant_identity": "sip_+12125550123",
         "ring_started_at": "2025-10-09T08:53:17.600Z",
     }
-    assert environment["livekit_evals_version"] == "0.4.0"
+    assert environment["livekit_evals_version"] == "0.4.1"
     assert set(environment) == {"livekit_evals_version", "livekit_agents_version", "livekit_rtc_version",
                                 "python_version"}
     assert pushed == [{"api_key": "k", "api_base_url": BASE, "template": "You are {{name}}.", "version": "v3",
@@ -2288,6 +2288,12 @@ def test_the_refusal_hint_reads_the_servers_error_code():
     assert "SUPERBRYN_AGENT_ID" in call_report._refusal_hint(400, {"error": {"code": "agent_id_required"}})
     assert "not this key's agent" in call_report._refusal_hint(403, {"error": {"code": "agent_key_mismatch"}})
     assert "test_data:write" in call_report._refusal_hint(403, {"error": {"code": "insufficient_scope"}})
+    # A bad key is not a missing permission.
+    revoked = call_report._refusal_hint(401, {"error": {"message": "Invalid or revoked API key"}})
+    assert "revoked" in revoked and "test_data:write" not in revoked
+    expired = call_report._refusal_hint(401, {"error": {"message": "API key has expired.", "code": "key_expired"}})
+    assert "expired" in expired and "test_data:write" not in expired
+    assert call_report._refusal_hint(403, {"error": {"code": "missing_key_context"}}) == ""
 
 
 async def test_a_console_run_sends_nothing(http):
