@@ -2288,6 +2288,12 @@ def test_the_refusal_hint_reads_the_servers_error_code():
     assert "SUPERBRYN_AGENT_ID" in call_report._refusal_hint(400, {"error": {"code": "agent_id_required"}})
     assert "not this key's agent" in call_report._refusal_hint(403, {"error": {"code": "agent_key_mismatch"}})
     assert "test_data:write" in call_report._refusal_hint(403, {"error": {"code": "insufficient_scope"}})
+    # A bad key is not a missing permission.
+    revoked = call_report._refusal_hint(401, {"error": {"message": "Invalid or revoked API key"}})
+    assert "revoked" in revoked and "test_data:write" not in revoked
+    expired = call_report._refusal_hint(401, {"error": {"message": "API key has expired.", "code": "key_expired"}})
+    assert "expired" in expired and "test_data:write" not in expired
+    assert call_report._refusal_hint(403, {"error": {"code": "missing_key_context"}}) == ""
 
 
 async def test_a_console_run_sends_nothing(http):

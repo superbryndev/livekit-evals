@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A refused report's log line no longer blames `test_data:write` for every 401 or 403. A missing, wrong or revoked key
+  (401) and an expired key (401 `key_expired`) now say so; only a 403 `insufficient_scope` names the permission.
+
 ## [0.4.0] - 2026-10-28
 
 One entry point and one report per call. `attach(ctx, session)` replaces both 0.3.x paths (`create_webhook_handler`
