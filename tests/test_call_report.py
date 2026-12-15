@@ -29,6 +29,7 @@ needs_livekit_1_8 = pytest.mark.skipif(
     tuple(int(part) for part in LIVEKIT_AGENTS_VERSION.split(".")[:2]) < (1, 8), reason="a livekit-agents 1.8 feature")
 
 OUR_NUMBER = "+14155550100"
+OUR_SIP_NAME = "sim-0f3c1a2b4d5e6f708192a3b4c5d6e7f8"
 THEIR_NUMBER = "+16505550199"
 AGENT_UUID = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b"
 BASE = "https://sb.test"
@@ -350,6 +351,41 @@ async def test_a_trunk_number_given_as_digits_only_is_sent_with_its_plus(http):
     assert await recognised(ctx) is True
     [started] = http.posts("call.started")
     assert (started.body["from"], started.body["to"]) == (OUR_NUMBER, THEIR_NUMBER)
+
+
+@pytest.mark.parametrize("production", [True, False])
+async def test_a_call_to_a_tests_one_time_sip_address_is_a_test_call(http, production):
+    ctx = FakeCtx(FakeRoom([sip_participant(phone=OUR_SIP_NAME, rule="", **{"sip.callStatus": "active"})]))
+    attach(ctx, session_with(), api_key="k", base_url=BASE, production=production)
+
+    assert await recognised(ctx) is True
+    assert http.gets() == []  # the address is in no list: there is one per test
+    [started] = http.posts("call.started")
+    assert started.body["surface"] == "testing"
+    # SuperBryn finds the test by the address, so it is sent as dialled
+    assert (started.body["from"], started.body["to"]) == (THEIR_NUMBER, OUR_SIP_NAME)
+
+
+@pytest.mark.parametrize("address, ours", [
+    (OUR_SIP_NAME, True), (OUR_SIP_NAME.upper(), True), (f"+{OUR_SIP_NAME}", True),
+    (f"sip:{OUR_SIP_NAME}@x1234567890.sip.livekit.cloud", True),
+    (f"<sips:{OUR_SIP_NAME}@h:5061;transport=tls>", True), (f"{OUR_SIP_NAME}@h", True),
+    ("sim-123", False), (OUR_SIP_NAME + "0", False), (OUR_SIP_NAME[:-1], False), (f"x{OUR_SIP_NAME}", False),
+    ("sim-" + "g" * 32, False), ("sip:bot@customer.example", False), ("+16505550123", False),
+])
+async def test_only_a_tests_whole_sip_address_is_ours(http, address, ours):
+    ctx = FakeCtx(FakeRoom([sip_participant(phone=address, rule="", **{"sip.callStatus": "active"})]))
+    attach(ctx, session_with(), api_key="k", base_url=BASE, production=False)
+    await recognised(ctx)
+    assert bool(http.posts("call.started")) is ours
+
+
+async def test_a_caller_named_like_a_tests_sip_address_is_still_a_production_call(http):
+    ctx = FakeCtx(FakeRoom([sip_participant(phone=OUR_SIP_NAME)]))  # the caller picks this name
+    attach(ctx, session_with(), api_key="k", base_url=BASE)
+    await recognised(ctx)
+    [started] = http.posts("call.started")
+    assert started.body["surface"] == "observability"
 
 
 async def test_candidate_confirmed_by_server_sends_both_events(http):
@@ -2143,7 +2179,7 @@ async def test_context_names_the_first_agent_s_prompt_the_room_and_the_caller(ht
         "participant_identity": "sip_+12125550123",
         "ring_started_at": "2025-10-09T08:53:17.600Z",
     }
-    assert environment["livekit_evals_version"] == "0.4.1"
+    assert environment["livekit_evals_version"] == "0.4.2"
     assert set(environment) == {"livekit_evals_version", "livekit_agents_version", "livekit_rtc_version",
                                 "python_version"}
     assert pushed == [{"api_key": "k", "api_base_url": BASE, "template": "You are {{name}}.", "version": "v3",

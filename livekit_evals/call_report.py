@@ -45,6 +45,8 @@ _REPORT_PATH = "/public-api/v1/calls/agent-data"
 _CALLER_NUMBERS_PATH = "/public-api/v1/test-calls/caller-numbers"
 _CREDENTIALS_PATH = "/api/recording-credentials"
 _TEST_ID_KEY_SUFFIXES = ("x-superbryn-call-id", "superbryn_call_id")
+# the one-time SIP address each SuperBryn test gives an agent to call: "sim-" + 32 hex, alone or in a SIP URI
+_TEST_SIP_ADDRESS = re.compile(r"<?(?:sips?:)?\+?sim-[0-9a-f]{32}(?:[@:;>]|$)", re.IGNORECASE)
 
 _SIP_WAIT_S = 15.0
 _POLL_S = 0.25
@@ -310,7 +312,9 @@ class CallReport:
         """Pick the surface, then record (production) and send call.started."""
         self._test_id = _test_id(self._ctx, attributes)
         remote = _e164(attributes.get("sip.phoneNumber") or None) if sip else None
-        if self._test_id or await _is_caller_number(remote, self._base_url, self._api_key):
+        # only as the address dialled: a caller can put any name in an inbound call's
+        test_address = not inbound and _TEST_SIP_ADDRESS.match(remote or "")
+        if self._test_id or test_address or await _is_caller_number(remote, self._base_url, self._api_key):
             self._surface = "testing"
         elif self._production:
             self._surface = "observability"

@@ -99,6 +99,9 @@ rendered for the call are sent as `context.system_prompt` and matched as text.
   every job on the host shares; a refused key is asked again after an hour, an unanswered fetch after a minute.
   A test call's data is stored only with `test_data:write`: with a Monitor-only key, SuperBryn's test calls are
   recognised and kept out of Monitor.
+- **Agents that call SuperBryn's SIP address** need nothing more either: each test's Custom cURL carries its own address,
+  `sip:sim-<32 hex>@<host>`, and a call to it is recognised. LiveKit takes the two parts separately: `sip_call_to` is the
+  name before the `@`, and the outbound trunk's address (or `trunk.hostname` on the request) is the host after it.
 - **SIP endpoint tests** carry an `X-SuperBryn-Call-Id` header. Set your inbound trunk's `include_headers` to X headers
   (`SIP_X_HEADERS`), or map `X-SuperBryn-Call-Id` with `headers_to_attributes` to an attribute named
   `superbryn_call_id` (any name ending in `superbryn_call_id` or `x-superbryn-call-id` works).
