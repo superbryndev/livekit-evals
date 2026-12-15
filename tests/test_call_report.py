@@ -374,7 +374,18 @@ async def test_a_call_to_a_tests_one_time_sip_address_is_a_test_call(http, produ
     ("sim-" + "g" * 32, False), ("sip:bot@customer.example", False), ("+16505550123", False),
 ])
 async def test_only_a_tests_whole_sip_address_is_ours(http, address, ours):
-    assert await call_report._is_caller_number(address, BASE, "k") is ours
+    ctx = FakeCtx(FakeRoom([sip_participant(phone=address, rule="", **{"sip.callStatus": "active"})]))
+    attach(ctx, session_with(), api_key="k", base_url=BASE, production=False)
+    await recognised(ctx)
+    assert bool(http.posts("call.started")) is ours
+
+
+async def test_a_caller_named_like_a_tests_sip_address_is_still_a_production_call(http):
+    ctx = FakeCtx(FakeRoom([sip_participant(phone=OUR_SIP_NAME)]))  # the caller picks this name
+    attach(ctx, session_with(), api_key="k", base_url=BASE)
+    await recognised(ctx)
+    [started] = http.posts("call.started")
+    assert started.body["surface"] == "observability"
 
 
 async def test_candidate_confirmed_by_server_sends_both_events(http):

@@ -312,7 +312,9 @@ class CallReport:
         """Pick the surface, then record (production) and send call.started."""
         self._test_id = _test_id(self._ctx, attributes)
         remote = _e164(attributes.get("sip.phoneNumber") or None) if sip else None
-        if self._test_id or await _is_caller_number(remote, self._base_url, self._api_key):
+        # only as the address dialled: a caller can put any name in an inbound call's
+        test_address = not inbound and _TEST_SIP_ADDRESS.match(remote or "")
+        if self._test_id or test_address or await _is_caller_number(remote, self._base_url, self._api_key):
             self._surface = "testing"
         elif self._production:
             self._surface = "observability"
@@ -782,12 +784,9 @@ def _attribute_test_ids(attributes: dict[str, str]) -> Iterator[str]:
 
 
 async def _is_caller_number(number: Optional[str], base_url: str, api_key: str) -> bool:
-    """True when the remote SIP number is one SuperBryn tests call from or that customers dial, or a test's own
-    one-time SIP address (in no list: there is one per test)."""
+    """True when the remote SIP number is one SuperBryn tests call from or that customers dial."""
     if not number:
         return False
-    if _TEST_SIP_ADDRESS.match(number):
-        return True
     numbers = await _caller_numbers(base_url, api_key)
     return any(_same_number(number, n) for n in numbers or ())
 
