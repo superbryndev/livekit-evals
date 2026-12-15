@@ -45,6 +45,8 @@ _REPORT_PATH = "/public-api/v1/calls/agent-data"
 _CALLER_NUMBERS_PATH = "/public-api/v1/test-calls/caller-numbers"
 _CREDENTIALS_PATH = "/api/recording-credentials"
 _TEST_ID_KEY_SUFFIXES = ("x-superbryn-call-id", "superbryn_call_id")
+# the one-time SIP address each SuperBryn test gives an agent to call: "sim-" + 32 hex, alone or in a SIP URI
+_TEST_SIP_ADDRESS = re.compile(r"<?(?:sips?:)?\+?sim-[0-9a-f]{32}(?:[@:;>]|$)", re.IGNORECASE)
 
 _SIP_WAIT_S = 15.0
 _POLL_S = 0.25
@@ -780,9 +782,12 @@ def _attribute_test_ids(attributes: dict[str, str]) -> Iterator[str]:
 
 
 async def _is_caller_number(number: Optional[str], base_url: str, api_key: str) -> bool:
-    """True when the remote SIP number is one SuperBryn tests call from or that customers dial."""
+    """True when the remote SIP number is one SuperBryn tests call from or that customers dial, or a test's own
+    one-time SIP address (in no list: there is one per test)."""
     if not number:
         return False
+    if _TEST_SIP_ADDRESS.match(number):
+        return True
     numbers = await _caller_numbers(base_url, api_key)
     return any(_same_number(number, n) for n in numbers or ())
 

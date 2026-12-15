@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-15
+
+### Added
+
+- An outbound call to the one-time SIP address SuperBryn gives a test (`sim-` and 32 hex characters) is recognised as a
+  test call without a test ID, as calls to SuperBryn's phone numbers are.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed
@@ -288,7 +295,9 @@ Realtime (speech-to-speech) models only. Cascaded (STT, LLM, TTS) agents send ex
 - Secure environment variable handling
 - No sensitive data logged in production
 
-[Unreleased]: https://github.com/superbryndev/livekit-evals/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/superbryndev/livekit-evals/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/superbryndev/livekit-evals/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/superbryndev/livekit-evals/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/superbryndev/livekit-evals/compare/v0.3.4...v0.4.0
 [0.3.4]: https://github.com/superbryndev/livekit-evals/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/superbryndev/livekit-evals/compare/v0.3.2...v0.3.3
