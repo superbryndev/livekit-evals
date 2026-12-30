@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-30
+
+### Added
+
+- `diagnostics.telephony`: SIP call IDs, trunk and dispatch rule IDs, Twilio SIDs, `X-` headers and call status changes,
+  with raw network readings (jitter, packet loss, audio gaps, jitter buffer, round trip) every 5 seconds and LiveKit's
+  connection quality. 0.4.0 had removed these.
+
 ## [0.4.1] - 2026-12-11
 
 ### Fixed

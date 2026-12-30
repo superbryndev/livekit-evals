@@ -20,6 +20,7 @@ from livekit.agents.llm import AgentHandoff, ChatContext, ChatMessage, FunctionC
 from livekit.agents.metrics import AgentSessionUsage, LLMModelUsage, STTModelUsage, TTSModelUsage
 from livekit.agents.version import __version__ as LIVEKIT_AGENTS_VERSION
 from livekit.agents.voice.agent_activity import AgentActivity
+from livekit.rtc._proto import stats_pb2
 
 from livekit_evals import call_report
 from livekit_evals.call_report import attach
@@ -573,7 +574,7 @@ async def test_transcript_and_tool_call_mapping(http):
          "is_error": True, "start_ms": 7000, "end_ms": 7100},
         {"id": "call_3", "turn_id": "item_shipped", "name": "pending_tool", "arguments": {}, "start_ms": 7500},
     ]
-    assert "diagnostics" not in body  # nothing to report: the section is left out, not sent empty
+    assert body["diagnostics"] == {"telephony": {"dispatch_rule_id": "SDR_inbound"}}  # the session itself had nothing
 
 
 @needs_livekit_1_8
@@ -1559,6 +1560,7 @@ async def test_a_failing_section_is_left_out_alone(http, caplog):
         "configuration": {"llm": {"provider": "openai", "model": "gpt-4.1"}, "interruptions": {"enabled": True}},
         "turn_latencies": [{"turn_id": "item_a1", "transcriber_ms": 100, "endpointing_ms": 200,
                             "turn_ms": 800}],
+        "telephony": {"dispatch_rule_id": "SDR_inbound"},
     }
     assert caplog.text.count("left out of call.ended") == 2  # one line each: stt and turn_detection
 
@@ -2009,6 +2011,11 @@ async def test_ended_by(http, close, left, expected):
     assert http.posts("call.ended")[0].body.get("ended_by") == expected
 
 
+def watching_for_the_answer(room):
+    """The report listens to attribute changes all call long; a second listener is the wait for the answer."""
+    return len(room.handlers.get("participant_attributes_changed", [])) > 1
+
+
 def outbound_call(monkeypatch, status="dialing"):
     """An outbound phone call LiveKit is still dialling, on a clock tests move: (now, caller, room, ctx)."""
     now = [T0 + 5.0]
@@ -2025,7 +2032,7 @@ def iso_at(seconds):
 async def test_an_outbound_call_counts_from_its_answer_and_rings_from_its_dialling(http, monkeypatch, recorders):
     now, caller, room, ctx = outbound_call(monkeypatch)
     attach(ctx, FakeSession(chat("user", "Hi", 23.0)), api_key="k", base_url=BASE)
-    await until(lambda: room.handlers.get("participant_attributes_changed"))
+    await until(lambda: watching_for_the_answer(room))
     assert http.posts("call.started") == [] and recorders == []  # still ringing: no call yet, nothing recorded
 
     now[0] = T0 + 20.0
@@ -2050,7 +2057,7 @@ async def test_an_outbound_call_counts_from_its_answer_and_rings_from_its_dialli
 async def test_a_call_that_never_connected_says_why_and_is_not_recorded(http, monkeypatch, recorders, left, reason, by):
     now, caller, room, ctx = outbound_call(monkeypatch)
     attach(ctx, FakeSession(), api_key="k", base_url=BASE)
-    await until(lambda: room.handlers.get("participant_attributes_changed"))
+    await until(lambda: watching_for_the_answer(room))
     now[0] = T0 + 30.0
     caller.disconnect_reason = left
     del room.remote_participants[caller.identity]
@@ -2066,7 +2073,7 @@ async def test_a_call_that_never_connected_says_why_and_is_not_recorded(http, mo
 async def test_a_call_still_ringing_at_shutdown_is_reported_as_not_answered(http, monkeypatch, recorders):
     _, _, room, ctx = outbound_call(monkeypatch, status="ringing")
     attach(ctx, FakeSession(), api_key="k", base_url=BASE)
-    await until(lambda: room.handlers.get("participant_attributes_changed"))
+    await until(lambda: watching_for_the_answer(room))
     await ctx.shutdown()
 
     [ended] = http.posts("call.ended")
@@ -2086,7 +2093,7 @@ async def test_an_inbound_call_counts_from_when_it_joined_and_never_waits_for_th
 
     [started], [ended] = http.posts("call.started"), http.posts("call.ended")
     assert started.body["started_at"] == iso_at(0.0) and len(recorders) == 1
-    assert "participant_attributes_changed" not in room.handlers
+    assert not room.handlers["participant_attributes_changed"]
     assert ended.body["ended_reason"] == "room disconnected"  # still "ringing" at the end: not "not_answered"
 
 
@@ -2143,7 +2150,7 @@ async def test_context_names_the_first_agent_s_prompt_the_room_and_the_caller(ht
         "participant_identity": "sip_+12125550123",
         "ring_started_at": "2025-10-09T08:53:17.600Z",
     }
-    assert environment["livekit_evals_version"] == "0.4.1"
+    assert environment["livekit_evals_version"] == "0.4.2"
     assert set(environment) == {"livekit_evals_version", "livekit_agents_version", "livekit_rtc_version",
                                 "python_version"}
     assert pushed == [{"api_key": "k", "api_base_url": BASE, "template": "You are {{name}}.", "version": "v3",
@@ -2186,6 +2193,60 @@ async def test_end_of_turn_events_and_keypresses_are_sent_raw(http, monkeypatch)
                                          {"at_ms": 9000}]
     assert diagnostics["dtmf"] == [{"at_ms": 12100, "digit": "1"}, {"at_ms": 13000, "digit": "#"}]
     assert ctx.room.handlers["sip_dtmf_received"] == []  # let go of the room when the call ends
+
+
+def rtc_stats(received, lost, one_connection=False):
+    """What room.get_rtc_stats() gives for one received and one sent audio stream; with one peer connection (LiveKit's
+    default) all of it is under the publisher."""
+    inbound, outbound, remote = stats_pb2.RtcStats(), stats_pb2.RtcStats(), stats_pb2.RtcStats()
+    inbound.inbound_rtp.stream.kind = outbound.outbound_rtp.stream.kind = remote.remote_inbound_rtp.stream.kind = "audio"
+    inbound.inbound_rtp.received.packets_received, inbound.inbound_rtp.received.packets_lost = received, lost
+    inbound.inbound_rtp.received.jitter = 0.012
+    outbound.outbound_rtp.sent.packets_sent = 400
+    remote.remote_inbound_rtp.received.packets_lost = 2
+    remote.remote_inbound_rtp.received.jitter = 0.004
+    remote.remote_inbound_rtp.remote_inbound.round_trip_time = 0.0481
+    remote.remote_inbound_rtp.remote_inbound.round_trip_time_measurements = 3
+    if one_connection:
+        return SimpleNamespace(subscriber_stats=[], publisher_stats=[inbound, outbound, remote])
+    return SimpleNamespace(subscriber_stats=[inbound], publisher_stats=[outbound, remote])
+
+
+async def test_the_phone_leg_and_its_network_are_sent_raw(http):
+    caller = sip_participant(**{"sip.callID": "SCL_1", "sip.callIDFull": "abc@carrier", "sip.trunkID": "ST_1",
+                                "sip.twilio.callSid": "CA1", "sip.callStatus": "ringing",
+                                "sip.h.x-queue": "sales", "sip.h.authorization": "secret"})
+    ctx = FakeCtx(FakeRoom([caller], metadata=json.dumps({"superbryn_call_id": "sbc_1"})))
+    readings = [rtc_stats(100, 1), rtc_stats(490, 10, one_connection=True)]
+
+    async def get_rtc_stats():
+        return readings.pop(0)
+
+    ctx.room.get_rtc_stats = get_rtc_stats
+    ctx.room.local_participant = SimpleNamespace(identity="agent")
+    session = FakeSession()
+    attach(ctx, session, api_key="k", base_url=BASE)
+    await recognised(ctx)
+    await until(lambda: len(readings) == 1)
+    ctx.room.emit("participant_attributes_changed", {"sip.callStatus": "active"}, caller)
+    ctx.room.emit("connection_quality_changed", caller, rtc.ConnectionQuality.QUALITY_POOR)
+    ctx.room.emit("connection_quality_changed", ctx.room.local_participant, 2)
+    session.emit("close", SimpleNamespace(reason="participant_disconnected"))
+    await ctx.shutdown()
+
+    telephony = http.posts("call.ended")[0].body["diagnostics"]["telephony"]
+    assert {k: v for k, v in telephony.items() if isinstance(v, str)} == {
+        "sip_call_id": "SCL_1", "provider_call_id": "abc@carrier", "trunk_id": "ST_1",
+        "dispatch_rule_id": "SDR_inbound", "twilio_call_sid": "CA1"}
+    assert telephony["headers"] == {"x-queue": "sales"}
+    assert [c["status"] for c in telephony["status_changes"]] == ["ringing", "active"]
+    assert [(q["side"], q["rating"]) for q in telephony["connection_quality"]] == [("caller", "poor"),
+                                                                                    ("agent", "excellent")]
+    assert [n["caller"]["packets_received"] for n in telephony["network"]] == [100, 490]
+    last = telephony["network"][-1]
+    assert last["caller"]["packets_lost"] == 10 and last["caller"]["jitter_ms"] == 12.0
+    assert last["agent"] == {"packets_sent": 400, "bytes_sent": 0, "jitter_ms": 4.0, "packets_lost": 2}
+    assert last["round_trip_ms"] == 48.1
 
 
 async def test_each_agent_line_names_its_provider_request(http):
@@ -2234,7 +2295,7 @@ async def test_the_answer_is_watched_from_when_the_caller_joined_even_while_the_
 
     monkeypatch.setattr(call_report, "_is_caller_number", slow_lookup)
     attach(ctx, FakeSession(chat("user", "Hi", 23.0)), api_key="k", base_url=BASE)
-    await until(lambda: room.handlers.get("participant_attributes_changed"))  # watching while the lookup still runs
+    await until(lambda: watching_for_the_answer(room))  # watching while the lookup still runs
     now[0] = T0 + 20.0
     caller.attributes["sip.callStatus"] = "active"
     room.emit("participant_attributes_changed", {"sip.callStatus": "active"}, caller)
