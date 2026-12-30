@@ -47,6 +47,7 @@ _CREDENTIALS_PATH = "/api/recording-credentials"
 _TEST_ID_KEY_SUFFIXES = ("x-superbryn-call-id", "superbryn_call_id")
 
 _SIP_WAIT_S = 15.0
+_CONNECT_WAIT_S = 60.0
 _POLL_S = 0.25
 # sip.callStatus once the phone call is connected ("automation": connected, still dialling DTMF)
 _ANSWERED = ("active", "automation")
@@ -74,6 +75,10 @@ _MAX_LLM_REQUESTS = 2000
 _MAX_ERRORS = 500
 _MAX_EVENTS = 5000
 _MAX_DIGIT = 8
+_NETWORK_POLL_S = 5.0
+_NETWORK_TIMEOUT_S = 1.0
+_MAX_NETWORK_SAMPLES = 1000
+_MAX_SIP_HEADERS = 50
 _MAX_URL = 2000
 _MAX_SYSTEM_PROMPT = 200_000
 # The server takes times between the years 2000 and 2100.
@@ -210,6 +215,11 @@ class CallReport:
         self._interruptions: Optional[dict[str, Any]] = None  # the running agent's, sampled during the call
         self._sample_failed = False
         self._dtmf: list[tuple[float, str]] = []  # (when, digit) of each key the caller pressed
+        self._call_status: list[tuple[float, str]] = []  # (when, sip.callStatus) of each change
+        self._quality: list[tuple[float, str, str]] = []  # (when, "caller" or "agent", LiveKit's rating) of each change
+        self._network: list[tuple[float, dict[str, Any]]] = []  # (when, WebRTC audio stats)
+        self._network_task: Optional[asyncio.Task] = None
+        self._last_network: Optional[asyncio.Task] = None  # the sample taken as the session closes
         self._recorder: Optional[RecordingManager] = None
         self._recording_url: Optional[str] = None
 
@@ -256,13 +266,18 @@ class CallReport:
                 session.on(event, callback)
             except Exception as e:  # noqa: BLE001 - not an event emitter: those fields are left out
                 logger.debug("SUPERBRYN_CALL_REPORT: cannot listen to %s: %s", event, e)
-        try:
-            ctx.room.on("sip_dtmf_received", self._on_dtmf)
-        except Exception as e:  # noqa: BLE001 - keypresses are left out
-            logger.debug("SUPERBRYN_CALL_REPORT: cannot listen to keypresses: %s", e)
+        for event, callback in self._room_listeners():
+            try:
+                ctx.room.on(event, callback)
+            except Exception as e:  # noqa: BLE001 - what the event carries is left out
+                logger.debug("SUPERBRYN_CALL_REPORT: cannot listen to %s: %s", event, e)
         self._sample()  # attached after session.start(): the first agent is already running
         self._task = loop.create_task(self._run(), name="superbryn_call_report")
         ctx.add_shutdown_callback(self._on_shutdown)
+
+    def _room_listeners(self) -> tuple[tuple[str, Callable[..., None]], ...]:
+        return (("sip_dtmf_received", self._on_dtmf), ("participant_attributes_changed", self._on_attributes),
+                ("connection_quality_changed", self._on_quality), ("participant_connected", self._on_joined))
 
     def _confirmed(self) -> bool:
         """A recognised call, unless the server said it isn't a test or refused call.started."""
@@ -329,6 +344,12 @@ class CallReport:
             self._ring_ts = self._started_ts
         block = ({"superbryn_call_id": self._test_id} if self._surface == "testing"
                  else {"direction": ("inbound" if inbound else "outbound") if sip else None})
+        joined_as = attributes.get("sip.callStatus")
+        # a change heard during the lookups above is already listed: the status it joined with goes before it
+        if joined_as and (not self._call_status or self._call_status[0][1] != joined_as):
+            self._call_status.insert(0, (self._started_ts, joined_as))
+        if callable(_attr(self._ctx.room, "get_rtc_stats")):
+            self._network_task = asyncio.create_task(self._poll_network(), name="superbryn_network_stats")
         self._start_fields = _compact({
             "agent_id": self._agent_id,
             "from": _cut(remote if inbound else trunk, _MAX_ID),
@@ -394,8 +415,14 @@ class CallReport:
             # call.ended repeats the start fields, so once they are set it can be sent alone
             self._task.cancel()
             await asyncio.wait({self._task})
-        with contextlib.suppress(Exception):
-            self._ctx.room.off("sip_dtmf_received", self._on_dtmf)
+        for event, callback in self._room_listeners():
+            with contextlib.suppress(Exception):
+                self._ctx.room.off(event, callback)
+        if self._network_task is not None:
+            self._network_task.cancel()
+            if self._last_network is None:
+                self._last_network = asyncio.create_task(self._sample_network())
+            await asyncio.wait({self._network_task, self._last_network})
         await asyncio.gather(self._send_ended(reason), self._stop_recording())
 
     async def _send_ended(self, reason: str) -> None:
@@ -436,7 +463,9 @@ class CallReport:
             "diagnostics": _section("diagnostics", _diagnostics, session, items, transcript, self._tools_seen,
                                     self._turn_detection, llm_requests, errors, requests, speech, self._interruptions,
                                     _section("eou_events", _eou_events, events, base),
-                                    _section("dtmf", _dtmf, self._dtmf, base)),
+                                    _section("dtmf", _dtmf, self._dtmf, base),
+                                    _section("telephony", _telephony, self._caller, self._call_status, self._network,
+                                             self._quality, base)),
             "context": _section("context", self._context),
             "custom_data": _section("custom_data", _custom_data, self._custom_data),
         }))
@@ -478,6 +507,9 @@ class CallReport:
     def _on_close(self, event: Any) -> None:
         """Keep the session's close reason (a CloseReason value) for ended_reason, its time, and its error when it
         closed on one; never raises."""
+        if self._network_task is not None and self._last_network is None:
+            with contextlib.suppress(RuntimeError):  # no running loop
+                self._last_network = asyncio.get_running_loop().create_task(self._sample_network())
         try:
             reason = getattr(event, "reason", None)
             if reason is not None:
@@ -491,6 +523,60 @@ class CallReport:
                                               "error_message": _error_message(error)})
         except Exception as e:  # noqa: BLE001
             logger.debug("SUPERBRYN_CALL_REPORT: unreadable close event: %s", e)
+
+    def _on_joined(self, participant: Any) -> None:
+        """Follow the caller to the new participant LiveKit makes when the agent reconnects, and take a phone caller who
+        joined too late for call.started; never raises."""
+        try:
+            late = (self._caller is None and self._started_ts is not None
+                    and getattr(participant, "kind", None) == rtc.ParticipantKind.PARTICIPANT_KIND_SIP)
+            if not late and not _same(participant, self._caller):
+                return
+            self._caller = participant
+            status = (_attr(participant, "attributes") or {}).get("sip.callStatus")
+            if status and (not self._call_status or self._call_status[-1][1] != status):
+                self._on_attributes({"sip.callStatus": status}, participant)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("SUPERBRYN_CALL_REPORT: unreadable participant: %s", e)
+
+    def _on_attributes(self, changed: Any, participant: Any) -> None:
+        """Keep each change of the phone call's status, and when; never raises."""
+        try:
+            status = (changed or {}).get("sip.callStatus")
+            if status and _same(participant, self._caller or participant) and len(self._call_status) < _MAX_EVENTS:
+                self._call_status.append((time.time(), status))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("SUPERBRYN_CALL_REPORT: unreadable participant attributes: %s", e)
+
+    def _on_quality(self, participant: Any, quality: Any) -> None:
+        """Keep each change of LiveKit's connection rating for the caller and the agent; never raises."""
+        try:
+            local = _attr(self._ctx.room, "local_participant")
+            side = ("agent" if participant is not None and participant is local
+                    else "caller" if _same(participant, self._caller) else None)
+            rating = _quality_name(quality)
+            if side and rating and len(self._quality) < _MAX_EVENTS:
+                self._quality.append((time.time(), side, rating))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("SUPERBRYN_CALL_REPORT: unreadable connection quality: %s", e)
+
+    async def _poll_network(self) -> None:
+        while True:
+            await self._sample_network()
+            await asyncio.sleep(_NETWORK_POLL_S)
+
+    async def _sample_network(self) -> None:
+        """One reading of the room's WebRTC audio stats; a failed one is skipped. Never raises."""
+        try:
+            stats = await asyncio.wait_for(self._ctx.room.get_rtc_stats(), _NETWORK_TIMEOUT_S)
+            reading = _network_reading(stats)
+        except Exception as e:  # noqa: BLE001 - the room is not connected, or is already gone
+            logger.debug("SUPERBRYN_CALL_REPORT: no network stats: %s", e)
+            return
+        if reading:
+            # counters only grow, so past the limit the newest reading replaces the last one
+            del self._network[_MAX_NETWORK_SAMPLES - 1:]
+            self._network.append((time.time(), reading))
 
     def _on_dtmf(self, dtmf: Any) -> None:
         """Keep each key the caller pressed, and when; never raises."""
@@ -599,11 +685,19 @@ def _refusal_hint(status: int, data: Any) -> str:
     return ""
 
 
+def _same(a: Any, b: Any) -> bool:
+    """The same person: LiveKit makes a new participant object for them when the agent reconnects."""
+    if a is None or b is None:
+        return False
+    identity = _attr(a, "identity")
+    return a is b or bool(identity and identity == _attr(b, "identity"))
+
+
 async def _wait_for_caller(room: Any) -> Any:
-    """The room's SIP participant, polling up to 15 s for one to join; a web caller (a standard participant) when
-    one is there and no SIP one is; None if neither joins."""
+    """The room's SIP participant, polling up to 15 s for one to join once the agent is in the room (up to 60 s for
+    that); a web caller (a standard participant) when one is there and no SIP one is; None if neither joins."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _SIP_WAIT_S
+    deadline, connect_by = loop.time() + _SIP_WAIT_S, loop.time() + _CONNECT_WAIT_S
     kinds = (rtc.ParticipantKind.PARTICIPANT_KIND_SIP, rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
     while True:
         participants = list(getattr(room, "remote_participants", {}).values())
@@ -611,6 +705,8 @@ async def _wait_for_caller(room: Any) -> Any:
             found = next((p for p in participants if getattr(p, "kind", None) == kind), None)
             if found is not None:
                 return found
+        if _attr(room, "connection_state") == rtc.ConnectionState.CONN_DISCONNECTED and loop.time() < connect_by:
+            deadline = loop.time() + _SIP_WAIT_S
         if loop.time() >= deadline:
             return None
         await asyncio.sleep(_POLL_S)
@@ -628,7 +724,7 @@ async def _wait_for_answer(room: Any, caller: Any) -> tuple[bool, Optional[float
     answered: list[float] = []
 
     def on_change(changed: Any, participant: Any) -> None:
-        if participant is caller and (changed or {}).get("sip.callStatus") in _ANSWERED and not answered:
+        if _same(participant, caller) and (changed or {}).get("sip.callStatus") in _ANSWERED and not answered:
             answered.append(time.time())
 
     try:
@@ -637,10 +733,14 @@ async def _wait_for_answer(room: Any, caller: Any) -> tuple[bool, Optional[float
         pass
     try:
         while True:
+            here = _attr(room, "remote_participants") or {}
+            caller = here.get(_attr(caller, "identity")) or caller
             status = (_attr(caller, "attributes") or {}).get("sip.callStatus")
             if answered or status in _ANSWERED:
                 return True, answered[0] if answered else time.time()
-            left = _attr(caller, "identity") not in (_attr(room, "remote_participants") or {})
+            # a reconnect empties the room for a moment: the caller is still on the line
+            left = (_attr(caller, "identity") not in here
+                    and _attr(room, "connection_state") != rtc.ConnectionState.CONN_RECONNECTING)
             if left or status == "hangup" or _attr(caller, "disconnect_reason") is not None:
                 return False, None
             await asyncio.sleep(_POLL_S)
@@ -946,6 +1046,88 @@ def _dtmf(presses: list[tuple[float, str]], base: float) -> list[dict[str, Any]]
     return [{"at_ms": _ms(at, base), "digit": digit[:_MAX_DIGIT]} for at, digit in presses]
 
 
+def _quality_name(quality: Any) -> Optional[str]:
+    """LiveKit's rating in lower case ("excellent", "good", "poor", "lost"), from an enum member or its number."""
+    name = _attr(quality, "name")
+    if not isinstance(name, str):
+        name = _attr(rtc.ConnectionQuality(quality), "name")
+    name = name.lower().removeprefix("quality_")
+    return name if name in ("excellent", "good", "poor", "lost") else None
+
+
+def _network_reading(stats: Any) -> dict[str, Any]:
+    """The audio streams' WebRTC stats as LiveKit gives them (counters are totals so far): `caller` is the audio this
+    agent receives, `agent` the audio it sends as LiveKit received it. Covers the agent to LiveKit link only."""
+    # with one peer connection (LiveKit's default) the received audio is listed under the publisher too
+    reports = [*(_attr(stats, "publisher_stats") or ()), *(_attr(stats, "subscriber_stats") or ())]
+
+    def streams(kind: str) -> list[Any]:
+        found = [getattr(s, kind) for s in reports if s.WhichOneof("stats") == kind]
+        return [s for s in found if s.stream.kind == "audio"]
+
+    reading: dict[str, Any] = {}
+    received = max(streams("inbound_rtp"),
+                   key=lambda s: s.received.packets_received, default=None)
+    if received is not None:
+        reading["caller"] = _compact({
+            "jitter_ms": _tenths(received.received.jitter * 1000),
+            "packets_received": received.received.packets_received,
+            "packets_lost": max(0, received.received.packets_lost),
+            "bytes_received": received.inbound.bytes_received,
+            "samples_received": received.inbound.total_samples_received,
+            "concealed_samples": received.inbound.concealed_samples,
+            "silent_concealed_samples": received.inbound.silent_concealed_samples,
+            "jitter_buffer_delay_ms": _tenths(received.inbound.jitter_buffer_delay * 1000),
+            "jitter_buffer_emitted": received.inbound.jitter_buffer_emitted_count,
+            "audio_level": round(received.inbound.audio_level, 3),
+        })
+    sent = max(streams("outbound_rtp"), key=lambda s: s.sent.packets_sent, default=None)
+    if sent is not None:
+        heard = next((s for s in streams("remote_inbound_rtp") if s.stream.ssrc == sent.stream.ssrc), None)
+        measured = heard is not None and heard.remote_inbound.round_trip_time_measurements > 0
+        reading["agent"] = _compact({
+            "packets_sent": sent.sent.packets_sent,
+            "bytes_sent": sent.sent.bytes_sent,
+            "jitter_ms": _tenths(heard.received.jitter * 1000) if measured else None,
+            "packets_lost": max(0, heard.received.packets_lost) if measured else None,
+        })
+        if measured:
+            reading["round_trip_ms"] = _tenths(heard.remote_inbound.round_trip_time * 1000)
+    return reading
+
+
+def _tenths(value: float) -> Optional[float]:
+    return round(value, 1) if _is_num(value) and value >= 0 else None
+
+
+def _telephony(caller: Any, statuses: list[tuple[float, str]], network: list[tuple[float, dict[str, Any]]],
+               quality: list[tuple[float, str, str]], base: float) -> Optional[dict[str, Any]]:
+    """The phone leg's IDs and status changes, and the raw network readings; status changes carry a time of day, as
+    dialling comes before the call's start."""
+    attributes = _attr(caller, "attributes") or {}
+
+    def sip(name: str) -> Optional[str]:
+        value = attributes.get(name)
+        return _cut_utf16(value, _MAX_ID) if isinstance(value, str) and value else None
+
+    # x- headers only: a trunk set to pass every header also passes its credentials
+    headers = {_cut_utf16(k.removeprefix("sip.h."), _MAX_ID): _cut_utf16(v, _MAX_ID) for k, v in attributes.items()
+               if k.lower().startswith("sip.h.x-") and isinstance(v, str) and v}
+    return _compact({
+        "sip_call_id": sip("sip.callID"),
+        "provider_call_id": sip("sip.callIDFull"),
+        "trunk_id": sip("sip.trunkID"),
+        "dispatch_rule_id": sip("sip.ruleID"),
+        "twilio_call_sid": sip("sip.twilio.callSid"),
+        "twilio_account_sid": sip("sip.twilio.accountSid"),
+        "headers": dict(list(headers.items())[:_MAX_SIP_HEADERS]) or None,
+        "status_changes": [{"at": _iso(at), "status": _cut_utf16(status, _MAX_ID)} for at, status in statuses] or None,
+        "network": [{"at_ms": _ms(at, base), **reading} for at, reading in network] or None,
+        "connection_quality": [{"at_ms": _ms(at, base), "side": side, "rating": rating}
+                               for at, side, rating in quality] or None,
+    }) or None
+
+
 def _vendor(model: Optional[str], component: Any) -> Optional[str]:
     """The vendor behind a failing model: LiveKit Inference's "vendor/model", Bedrock's "amazon.", a known part of the
     model's name, else the plugin package it comes from (livekit.plugins.<vendor>)."""
@@ -1053,7 +1235,8 @@ def _diagnostics(session: Any, items: list[Any], transcript: list[dict[str, Any]
                  speech: Optional[list[tuple[float, Optional[float]]]] = None,
                  interruptions: Optional[dict[str, Any]] = None,
                  eou_events: Optional[list[dict[str, Any]]] = None,
-                 dtmf: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
+                 dtmf: Optional[list[dict[str, Any]]] = None,
+                 telephony: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
     """call.ended diagnostics, section by section: a section that fails is left out alone. turn_detection and
     interruptions are what the running agent used, when seen during the call; else they come from the session's
     options. speech is set for a realtime model, whose reply waits come from it and the requests."""
@@ -1081,6 +1264,7 @@ def _diagnostics(session: Any, items: list[Any], transcript: list[dict[str, Any]
         "errors": errors,
         "eou_events": eou_events,
         "dtmf": dtmf,
+        "telephony": telephony,
     }
     diagnostics = {k: _strict_json(k, v) for k, v in diagnostics.items() if _kept(k, v)}
     return {k: v for k, v in diagnostics.items() if _kept(k, v)} or None

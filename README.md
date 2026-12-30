@@ -137,11 +137,16 @@ it was dialled). Every `start_ms`, `end_ms` and `at_ms` counts from `started_at`
 | `ended_at`, `ended_reason`, `ended_by` | When the session closed, why (LiveKit's close reason or yours; an outbound phone call that never connected says `user_unavailable`, `user_rejected`, `sip_trunk_failure` or `not_answered`), and who ended it: `agent`, `caller` or `system`. |
 | `transcript[]` | Each line: `id`, `role`, `text`, `start_ms`, `end_ms`; caller lines `confidence`; agent lines `interrupted` and `provider_request_id`. |
 | `tool_calls[]` | `id`, `name`, `arguments`, `result`, `is_error`, `start_ms`, `end_ms`, and `turn_id`, the agent line it fed. |
-| `diagnostics` | `pipeline`; `configuration` (STT, LLM and TTS with voice and language, turn detection, interruptions, tools); `turn_latencies[]` per reply (`transcriber_ms`, `endpointing_ms`, `model_ms`, `voice_ms`, `turn_ms`); `usage`; `llm_requests[]` with each one's outcome; `errors[]` with `source_model` and `source_provider`; `eou_events[]`; `dtmf[]`. |
+| `diagnostics` | `pipeline`; `configuration` (STT, LLM and TTS with voice and language, turn detection, interruptions, tools); `turn_latencies[]` per reply (`transcriber_ms`, `endpointing_ms`, `model_ms`, `voice_ms`, `turn_ms`); `usage`; `llm_requests[]` with each one's outcome; `errors[]` with `source_model` and `source_provider`; `eou_events[]`; `dtmf[]`; `telephony` (below). |
 | `context` | `system_prompt` (the first agent's instructions as rendered), `prompt_ref`, `room_name`, `participant_identity`, `ring_started_at`, `environment` (package, livekit-agents, livekit-rtc and Python versions), and `close` when the session closed on an error. |
 | `custom_data` | Your keys, as given. |
 | `testing` | Test calls: `superbryn_call_id`, when the call carried one. |
 | `observability` | Production calls: `direction`, and `recording_url`, `stereo_recording_url`, `recording_url_source` on `call.ended`. |
+
+`diagnostics.telephony` holds the phone leg: LiveKit's and the carrier's SIP call IDs, the trunk and dispatch rule IDs,
+Twilio's call and account SIDs, `X-` headers the trunk passes with `include_headers`, and `status_changes[]`. It also
+holds raw network readings every 5 seconds (`network[]`: jitter, packets, audio gaps, jitter buffer, round trip) and
+`connection_quality[]`. The network readings cover the link between your agent and LiveKit, not the carrier's.
 
 No audio is sent, and the package computes no averages: SuperBryn works them out from these records.
 
@@ -209,7 +214,7 @@ What else changed:
   `is_deployed_on_lk_cloud`, `livekit_project_id`, `call_rate_usd`, `extended_capture`, `first_message`,
   `prompt_tools` and `sync_prompt` are not read. `set_external_recording_url(url)` is `report.set_recording_url(url)`.
 - The package no longer sends averages or counts (`speech_stats`, `latency`, turn-detection, interruption and VAD
-  summaries, network and WebRTC stats, SIP attributes); SuperBryn computes them from the raw records. Turn latency
+  summaries); network readings and SIP IDs are in `diagnostics.telephony` since 0.4.2; SuperBryn computes them from the raw records. Turn latency
   keys are snake_case (`transcriber_ms`, `endpointing_ms`, `model_ms`, `voice_ms`, `turn_ms`).
 - After a handoff, `context.system_prompt` is still the first agent's prompt; lines no longer carry an `agent_id`.
 
