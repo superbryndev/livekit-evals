@@ -47,6 +47,7 @@ _CREDENTIALS_PATH = "/api/recording-credentials"
 _TEST_ID_KEY_SUFFIXES = ("x-superbryn-call-id", "superbryn_call_id")
 
 _SIP_WAIT_S = 15.0
+_CONNECT_WAIT_S = 60.0
 _POLL_S = 0.25
 # sip.callStatus once the phone call is connected ("automation": connected, still dialling DTMF)
 _ANSWERED = ("active", "automation")
@@ -276,7 +277,7 @@ class CallReport:
 
     def _room_listeners(self) -> tuple[tuple[str, Callable[..., None]], ...]:
         return (("sip_dtmf_received", self._on_dtmf), ("participant_attributes_changed", self._on_attributes),
-                ("connection_quality_changed", self._on_quality))
+                ("connection_quality_changed", self._on_quality), ("participant_connected", self._on_joined))
 
     def _confirmed(self) -> bool:
         """A recognised call, unless the server said it isn't a test or refused call.started."""
@@ -343,8 +344,10 @@ class CallReport:
             self._ring_ts = self._started_ts
         block = ({"superbryn_call_id": self._test_id} if self._surface == "testing"
                  else {"direction": ("inbound" if inbound else "outbound") if sip else None})
-        if not self._call_status and attributes.get("sip.callStatus"):
-            self._call_status.append((self._started_ts, attributes["sip.callStatus"]))
+        joined_as = attributes.get("sip.callStatus")
+        # a change heard during the lookups above is already listed: the status it joined with goes before it
+        if joined_as and (not self._call_status or self._call_status[0][1] != joined_as):
+            self._call_status.insert(0, (self._started_ts, joined_as))
         if callable(_attr(self._ctx.room, "get_rtc_stats")):
             self._network_task = asyncio.create_task(self._poll_network(), name="superbryn_network_stats")
         self._start_fields = _compact({
@@ -521,11 +524,26 @@ class CallReport:
         except Exception as e:  # noqa: BLE001
             logger.debug("SUPERBRYN_CALL_REPORT: unreadable close event: %s", e)
 
+    def _on_joined(self, participant: Any) -> None:
+        """Follow the caller to the new participant LiveKit makes when the agent reconnects, and take a phone caller who
+        joined too late for call.started; never raises."""
+        try:
+            late = (self._caller is None and self._started_ts is not None
+                    and getattr(participant, "kind", None) == rtc.ParticipantKind.PARTICIPANT_KIND_SIP)
+            if not late and not _same(participant, self._caller):
+                return
+            self._caller = participant
+            status = (_attr(participant, "attributes") or {}).get("sip.callStatus")
+            if status and (not self._call_status or self._call_status[-1][1] != status):
+                self._on_attributes({"sip.callStatus": status}, participant)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("SUPERBRYN_CALL_REPORT: unreadable participant: %s", e)
+
     def _on_attributes(self, changed: Any, participant: Any) -> None:
         """Keep each change of the phone call's status, and when; never raises."""
         try:
             status = (changed or {}).get("sip.callStatus")
-            if status and participant is (self._caller or participant) and len(self._call_status) < _MAX_EVENTS:
+            if status and _same(participant, self._caller or participant) and len(self._call_status) < _MAX_EVENTS:
                 self._call_status.append((time.time(), status))
         except Exception as e:  # noqa: BLE001
             logger.debug("SUPERBRYN_CALL_REPORT: unreadable participant attributes: %s", e)
@@ -535,7 +553,7 @@ class CallReport:
         try:
             local = _attr(self._ctx.room, "local_participant")
             side = ("agent" if participant is not None and participant is local
-                    else "caller" if participant is not None and participant is self._caller else None)
+                    else "caller" if _same(participant, self._caller) else None)
             rating = _quality_name(quality)
             if side and rating and len(self._quality) < _MAX_EVENTS:
                 self._quality.append((time.time(), side, rating))
@@ -667,11 +685,19 @@ def _refusal_hint(status: int, data: Any) -> str:
     return ""
 
 
+def _same(a: Any, b: Any) -> bool:
+    """The same person: LiveKit makes a new participant object for them when the agent reconnects."""
+    if a is None or b is None:
+        return False
+    identity = _attr(a, "identity")
+    return a is b or bool(identity and identity == _attr(b, "identity"))
+
+
 async def _wait_for_caller(room: Any) -> Any:
-    """The room's SIP participant, polling up to 15 s for one to join; a web caller (a standard participant) when
-    one is there and no SIP one is; None if neither joins."""
+    """The room's SIP participant, polling up to 15 s for one to join once the agent is in the room (up to 60 s for
+    that); a web caller (a standard participant) when one is there and no SIP one is; None if neither joins."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _SIP_WAIT_S
+    deadline, connect_by = loop.time() + _SIP_WAIT_S, loop.time() + _CONNECT_WAIT_S
     kinds = (rtc.ParticipantKind.PARTICIPANT_KIND_SIP, rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
     while True:
         participants = list(getattr(room, "remote_participants", {}).values())
@@ -679,6 +705,8 @@ async def _wait_for_caller(room: Any) -> Any:
             found = next((p for p in participants if getattr(p, "kind", None) == kind), None)
             if found is not None:
                 return found
+        if _attr(room, "connection_state") == rtc.ConnectionState.CONN_DISCONNECTED and loop.time() < connect_by:
+            deadline = loop.time() + _SIP_WAIT_S
         if loop.time() >= deadline:
             return None
         await asyncio.sleep(_POLL_S)
@@ -696,7 +724,7 @@ async def _wait_for_answer(room: Any, caller: Any) -> tuple[bool, Optional[float
     answered: list[float] = []
 
     def on_change(changed: Any, participant: Any) -> None:
-        if participant is caller and (changed or {}).get("sip.callStatus") in _ANSWERED and not answered:
+        if _same(participant, caller) and (changed or {}).get("sip.callStatus") in _ANSWERED and not answered:
             answered.append(time.time())
 
     try:
@@ -705,10 +733,14 @@ async def _wait_for_answer(room: Any, caller: Any) -> tuple[bool, Optional[float
         pass
     try:
         while True:
+            here = _attr(room, "remote_participants") or {}
+            caller = here.get(_attr(caller, "identity")) or caller
             status = (_attr(caller, "attributes") or {}).get("sip.callStatus")
             if answered or status in _ANSWERED:
                 return True, answered[0] if answered else time.time()
-            left = _attr(caller, "identity") not in (_attr(room, "remote_participants") or {})
+            # a reconnect empties the room for a moment: the caller is still on the line
+            left = (_attr(caller, "identity") not in here
+                    and _attr(room, "connection_state") != rtc.ConnectionState.CONN_RECONNECTING)
             if left or status == "hangup" or _attr(caller, "disconnect_reason") is not None:
                 return False, None
             await asyncio.sleep(_POLL_S)

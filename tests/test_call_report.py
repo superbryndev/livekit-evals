@@ -2097,6 +2097,44 @@ async def test_an_inbound_call_counts_from_when_it_joined_and_never_waits_for_th
     assert ended.body["ended_reason"] == "room disconnected"  # still "ringing" at the end: not "not_answered"
 
 
+async def test_a_reconnect_while_it_rings_keeps_the_call_and_its_answer(http, monkeypatch, recorders):
+    now, caller, room, ctx = outbound_call(monkeypatch, status="ringing")
+    attach(ctx, FakeSession(chat("user", "Hi", 23.0)), api_key="k", base_url=BASE)
+    await until(lambda: watching_for_the_answer(room))
+    room.connection_state = rtc.ConnectionState.CONN_RECONNECTING
+    del room.remote_participants[caller.identity]
+    await asyncio.sleep(0.05)  # LiveKit empties the room, then adds the caller again as a new participant
+    again = SimpleNamespace(**{**vars(caller), "attributes": {**caller.attributes, "sip.callID": "SCL_1"}})
+    room.remote_participants[again.identity] = again
+    room.connection_state = rtc.ConnectionState.CONN_CONNECTED
+    room.emit("participant_connected", again)
+    now[0] = T0 + 20.0
+    again.attributes["sip.callStatus"] = "active"
+    room.emit("participant_attributes_changed", {"sip.callStatus": "active"}, again)
+    assert await recognised(ctx) is True
+    await ctx.shutdown("user_initiated")
+
+    [started], [ended] = http.posts("call.started"), http.posts("call.ended")
+    assert started.body["started_at"] == iso_at(20.0) and len(recorders) == 1
+    assert ended.body["ended_reason"] == "user_initiated"
+    telephony = ended.body["diagnostics"]["telephony"]
+    assert telephony["sip_call_id"] == "SCL_1"
+    assert [c["status"] for c in telephony["status_changes"]] == ["ringing", "active"]
+
+
+async def test_the_wait_for_a_caller_starts_once_the_agent_is_in_the_room(http):
+    room = FakeRoom()
+    room.connection_state = rtc.ConnectionState.CONN_DISCONNECTED
+    ctx = FakeCtx(room)
+    attach(ctx, FakeSession(chat("user", "Hi", 1.0)), api_key="k", base_url=BASE)
+    await asyncio.sleep(0.4)  # past _SIP_WAIT_S
+    room.connection_state = rtc.ConnectionState.CONN_CONNECTED
+    caller = sip_participant(phone="+12125550123")
+    room.remote_participants[caller.identity] = caller
+    assert await recognised(ctx) is True
+    assert http.posts("call.started")[0].body["from"] == "+12125550123"
+
+
 async def test_a_call_already_answered_when_attached_counts_from_then(http, monkeypatch):
     now, _, _, ctx = outbound_call(monkeypatch, status="active")  # e.g. dialled with wait_until_answered=True
     attach(ctx, FakeSession(), api_key="k", base_url=BASE)
@@ -2304,8 +2342,10 @@ async def test_the_answer_is_watched_from_when_the_caller_joined_even_while_the_
     assert await recognised(ctx) is True
     await ctx.shutdown()
 
-    [started] = http.posts("call.started")
+    [started], [ended] = http.posts("call.started"), http.posts("call.ended")
     assert started.body["started_at"] == iso_at(20.0)  # the answer, not when the lookup came back
+    assert ended.body["diagnostics"]["telephony"]["status_changes"] == [
+        {"at": iso_at(0.0), "status": "dialing"}, {"at": iso_at(20.0), "status": "active"}]
 
 
 def test_the_handle_never_raises_on_values_it_cannot_take(caplog):
